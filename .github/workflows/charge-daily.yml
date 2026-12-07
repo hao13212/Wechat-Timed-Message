@@ -1,0 +1,67 @@
+name: charge-daily
+
+# 每 10 分钟唤醒一次；真正"到点没到点"由脚本判断，只在北京时间 15:30 之后才发。
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: '强制发送一次（忽略时间窗，仅用于测试）'
+        required: false
+        default: false
+        type: boolean
+
+# 同一时间只跑一个，避免两条同时发出去
+concurrency:
+  group: charge-daily
+  cancel-in-progress: false
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 取今天的日期（北京）
+        id: d
+        run: echo "today=$(TZ=Asia/Shanghai date +%F)" >> "$GITHUB_OUTPUT"
+
+      - name: 占位文件
+        run: mkdir -p .sent-today && echo "${{ steps.d.outputs.today }}" > .sent-today/stamp
+
+      # 今天发过的话，这里会 cache-hit=true，后面的发送步骤直接跳过
+      - name: 领取今天的一次性锁
+        id: lock
+        uses: actions/cache@v4
+        with:
+          path: .sent-today
+          key: charge-sent-${{ steps.d.outputs.today }}
+
+      - name: 到点就发
+        id: send
+        if: steps.lock.outputs.cache-hit != 'true' || github.event.inputs.force == 'true'
+        env:
+          PPTOKEN: ${{ secrets.PPTOKEN }}
+          PPTOPIC: ${{ secrets.PPTOPIC }}
+          FORCE: ${{ github.event.inputs.force }}
+        run: |
+          echo "本次触发时间：$(TZ=Asia/Shanghai date '+%F %H:%M:%S')"
+          HM=$(TZ=Asia/Shanghai date +%H%M)
+
+          if [ "$FORCE" = "true" ]; then
+            echo "手动强制测试：跳过时间窗判断。"
+          elif [ "$HM" -lt 1530 ] || [ "$HM" -gt 1629 ]; then
+            echo "不在 15:30-16:29 窗口内，本次跳过，不发消息。"
+            exit 0
+          fi
+
+          # 想改文案，改下面 content 里的字就行
+          BODY=$(printf '{"token":"%s","topic":"%s","title":"充电提醒","content":"%s","template":"html"}' \
+            "$PPTOKEN" "$PPTOPIC" "十一提醒你：该给电瓶车充电啦")
+
+          RESP=$(curl -s -X POST https://www.pushplus.plus/send \
+            -H "Content-Type: application/json" \
+            -d "$BODY")
+
+          echo "PushPlus 返回：$RESP"
+          echo "$RESP" | grep -q '"code":200' || { echo "发送失败，请检查 token / topic"; exit 1; }
+          echo "已发出。"
