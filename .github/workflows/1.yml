@@ -1,52 +1,67 @@
-name: '1' # change here for `name`
-concurrency: report-${{ github.ref }}
+name: charge-daily
 
+# 每 10 分钟唤醒一次；真正"到点没到点"由脚本判断，只在北京时间 15:30 之后才发。
 on:
+  schedule:
+    - cron: '*/10 * * * *'
   workflow_dispatch:
     inputs:
-      delays:
-        description: 'Delayed time (Optional) 可选延迟时间'
+      force:
+        description: '强制发送一次（忽略时间窗，仅用于测试）'
         required: false
-  schedule:
-        - cron: '30 7 * * *'
+        default: false
+        type: boolean
+
+# 同一时间只跑一个，避免两条同时发出去
+concurrency:
+  group: charge-daily
+  cancel-in-progress: false
 
 jobs:
-  bot:
+  send:
     runs-on: ubuntu-latest
     steps:
-        - name: 'Checkout codes'
-          uses: actions/checkout@main
-        - name: 'Set up Python'
-          uses: actions/setup-python@main
-          with:
-            python-version: '3.x'
-        - name: 'Install requirements'
-          run: |
-            python -m pip install --upgrade pip
-            pip install -r requirements.txt
-        - name: Time wait ${{ github.event.inputs.delays }}
-          if: ${{ github.event.inputs.delays != '' }}
-          run: sleep ${{ github.event.inputs.delays }}
-        - name: 'Send Timed Message to Wechat'
-          env:
-            SERVERCHANSCKEY: ${{ secrets.SERVERCHANSCKEY }}
-            PPTOKEN: ${{ secrets.PPTOKEN }}
-            PPTOPIC: ${{ secrets.PPTOPIC }}
-            TITLE: ${{ secrets[format('TITLE{0}', github.workflow)] }}
-            MSG: ${{ secrets[format('MSG{0}', github.workflow)] }}
-            CONTENT: ${{ secrets[format('CONTENT{0}', github.workflow)] }}
-            IMAGE: ${{ secrets[format('IMAGE{0}', github.workflow)] }}
-            CORPID: ${{ secrets.CORPID }}
-            CORPSECRET: ${{ secrets.CORPSECRET }}
-            AGENTID: ${{ secrets.AGENTID }}
-          run: python Wechat-Timed-Message.py
-        - name: 'Re-run workflow if failed and GPATOKEN set'
-          if: ${{ failure() }}
-          run: |
-            workflow_url=`curl $GITHUB_API_URL/repos/${{ github.repository }}/actions/runs/${{ github.run_id }} | grep workflow_url | cut -d \" -f 4` \
-            && curl \
-            -X POST \
-            -H 'authorization: token ${{ secrets.GPATOKEN }}' \
-            -H "Accept: application/vnd.github.v3+json" \
-            $workflow_url/dispatches \
-            -d '{"ref":"${{ github.ref }}", "inputs": { "delays": "30m" }}'
+      - name: 取今天的日期（北京）
+        id: d
+        run: echo "today=$(TZ=Asia/Shanghai date +%F)" >> "$GITHUB_OUTPUT"
+
+      - name: 占位文件
+        run: mkdir -p .sent-today && echo "${{ steps.d.outputs.today }}" > .sent-today/stamp
+
+      # 今天发过的话，这里会 cache-hit=true，后面的发送步骤直接跳过
+      - name: 领取今天的一次性锁
+        id: lock
+        uses: actions/cache@v4
+        with:
+          path: .sent-today
+          key: charge-sent-${{ steps.d.outputs.today }}
+
+      - name: 到点就发
+        id: send
+        if: steps.lock.outputs.cache-hit != 'true' || github.event.inputs.force == 'true'
+        env:
+          PPTOKEN: ${{ secrets.PPTOKEN }}
+          PPTOPIC: ${{ secrets.PPTOPIC }}
+          FORCE: ${{ github.event.inputs.force }}
+        run: |
+          echo "本次触发时间：$(TZ=Asia/Shanghai date '+%F %H:%M:%S')"
+          HM=$(TZ=Asia/Shanghai date +%H%M)
+
+          if [ "$FORCE" = "true" ]; then
+            echo "手动强制测试：跳过时间窗判断。"
+          elif [ "$HM" -lt 1530 ] || [ "$HM" -gt 1629 ]; then
+            echo "不在 15:30-16:29 窗口内，本次跳过，不发消息。"
+            exit 0
+          fi
+
+          # 想改文案，改下面 content 里的字就行
+          BODY=$(printf '{"token":"%s","topic":"%s","title":"充电提醒","content":"%s","template":"html"}' \
+            "$PPTOKEN" "$PPTOPIC" "十一提醒你：该给电瓶车充电啦")
+
+          RESP=$(curl -s -X POST https://www.pushplus.plus/send \
+            -H "Content-Type: application/json" \
+            -d "$BODY")
+
+          echo "PushPlus 返回：$RESP"
+          echo "$RESP" | grep -q '"code":200' || { echo "发送失败，请检查 token / topic"; exit 1; }
+          echo "已发出。"
